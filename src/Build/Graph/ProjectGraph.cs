@@ -755,7 +755,11 @@ namespace Microsoft.Build.Graph
                 // Queue the project references for visitation, if the edge hasn't already been traversed.
                 foreach (var referenceNode in node.ProjectReferences)
                 {
-                    string[] applicableTargets = targetsToPropagate.GetApplicableTargetsForReference(referenceNode);
+                    ProjectItemInstance referenceItem = Edges[(node, referenceNode)];
+
+                    string[] applicableTargets = targetsToPropagate.GetApplicableTargetsForReference(
+                        referenceNode,
+                        ProjectInterpretation.IsPlatformNegotiationReferenceItem(referenceItem));
 
                     if (applicableTargets.Length == 0)
                     {
@@ -765,7 +769,7 @@ namespace Microsoft.Build.Graph
                     string[] expandedTargets = ExpandDefaultTargets(
                         applicableTargets,
                         referenceNode.ProjectInstance.DefaultTargets,
-                        Edges[(node, referenceNode)]);
+                        referenceItem);
 
                     var projectReferenceEdge = new ProjectGraphBuildRequest(
                         referenceNode,

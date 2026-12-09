@@ -50,10 +50,18 @@ namespace Microsoft.Build.Graph
 
         private readonly ProjectInterpretation _projectInterpretation;
 
+        private readonly int _degreeOfParallelism;
+        private readonly CancellationToken _cancellationToken;
+
         private readonly ProjectGraph.ProjectInstanceFactoryFunc _projectInstanceFactory;
         private readonly ProjectGraphMode _graphMode;
         private IReadOnlyDictionary<string, IReadOnlyCollection<string>> _solutionDependencies;
         private ConcurrentDictionary<ConfigurationMetadata, Lazy<ProjectInstance>> _platformNegotiationInstancesCache = new();
+
+        /// <summary>
+        /// Configurations that only exist in the graph to answer platform negotiation calls. See <see cref="AddPlatformNegotiationNodes"/>.
+        /// </summary>
+        private HashSet<ConfigurationMetadata> _platformNegotiationLeafConfigurations;
 
         /// <summary>
         /// Tracks which projects are referencing each project. Used to provide better error messages
@@ -89,6 +97,8 @@ namespace Microsoft.Build.Graph
             _projectInstanceFactory = projectInstanceFactory;
             _projectInterpretation = projectInterpretation;
             _graphMode = mode;
+            _degreeOfParallelism = degreeOfParallelism;
+            _cancellationToken = cancellationToken;
         }
 
         public void BuildGraph()
@@ -99,6 +109,8 @@ namespace Microsoft.Build.Graph
             }
 
             var allParsedProjects = FindGraphNodes();
+
+            AddPlatformNegotiationNodes(allParsedProjects);
 
             AddEdges(allParsedProjects);
 
@@ -140,19 +152,24 @@ namespace Microsoft.Build.Graph
 
             if (_solutionDependencies != null && _solutionDependencies.Count != 0)
             {
-                AddEdgesFromSolution(allParsedProjects, _solutionDependencies, Edges);
+                AddEdgesFromSolution(allParsedProjects, _solutionDependencies, _platformNegotiationLeafConfigurations, Edges);
             }
         }
 
         private void AddEdgesFromProjectReferenceItems(Dictionary<ConfigurationMetadata, ParsedProject> allParsedProjects, GraphEdges edges)
         {
-            Dictionary<ProjectGraphNode, HashSet<ProjectGraphNode>> transitiveReferenceCache = new(allParsedProjects.Count);
+            Dictionary<ProjectGraphNode, TransitiveReferences> transitiveReferenceCache = new(allParsedProjects.Count);
 
             foreach (var parsedProject in allParsedProjects)
             {
                 var currentNode = parsedProject.Value.GraphNode;
 
                 var requiresTransitiveProjectReferences = _projectInterpretation.RequiresTransitiveProjectReferences(currentNode);
+
+                // Transitive project references go through the same GetTargetFrameworks call as direct references, so a project
+                // that negotiates platforms also needs the platform negotiation nodes of its transitive references.
+                var requiresTransitivePlatformNegotiationReferences = requiresTransitiveProjectReferences
+                    && ProjectInterpretation.RequiresPlatformNegotiationReferences(currentNode);
 
                 foreach (var referenceInfo in parsedProject.Value.ReferenceInfos)
                 {
@@ -162,10 +179,13 @@ namespace Microsoft.Build.Graph
                         referenceInfo.ProjectReferenceItem,
                         edges);
 
-                    // Add transitive references only if the project requires it.
-                    if (requiresTransitiveProjectReferences)
+                    // Add transitive references only if the project requires it. Platform negotiation references only call
+                    // GetTargetFrameworks, so the references of the negotiated project are not transitive references of this project.
+                    if (requiresTransitiveProjectReferences && !referenceInfo.IsPlatformNegotiationReference)
                     {
-                        foreach (var transitiveProjectReference in GetTransitiveProjectReferencesExcludingSelf(allParsedProjects[referenceInfo.ReferenceConfiguration]))
+                        TransitiveReferences transitiveReferences = GetTransitiveProjectReferencesExcludingSelf(allParsedProjects[referenceInfo.ReferenceConfiguration]);
+
+                        foreach (var transitiveProjectReference in transitiveReferences.References)
                         {
                             currentNode.AddProjectReference(
                                 transitiveProjectReference,
@@ -177,13 +197,36 @@ namespace Microsoft.Build.Graph
                                     definingFileEscaped: currentNode.ProjectInstance.FullPath),
                                 edges);
                         }
+
+                        if (requiresTransitivePlatformNegotiationReferences && transitiveReferences.PlatformNegotiationReferences is not null)
+                        {
+                            // Like transitive references, this assumes the requester computes the same global properties for the
+                            // negotiation call as the intermediate project that references the negotiated project directly.
+                            foreach (var platformNegotiationReference in transitiveReferences.PlatformNegotiationReferences)
+                            {
+                                if (platformNegotiationReference == currentNode)
+                                {
+                                    continue;
+                                }
+
+                                currentNode.AddProjectReference(
+                                    platformNegotiationReference,
+                                    new ProjectItemInstance(
+                                        project: currentNode.ProjectInstance,
+                                        itemType: ProjectInterpretation.PlatformNegotiationReferenceItemName,
+                                        includeEscaped: EscapingUtilities.Escape(platformNegotiationReference.ProjectInstance.FullPath),
+                                        directMetadata: null,
+                                        definingFileEscaped: currentNode.ProjectInstance.FullPath),
+                                    edges);
+                            }
+                        }
                     }
                 }
             }
 
-            HashSet<ProjectGraphNode> GetTransitiveProjectReferencesExcludingSelf(ParsedProject parsedProject)
+            TransitiveReferences GetTransitiveProjectReferencesExcludingSelf(ParsedProject parsedProject)
             {
-                if (transitiveReferenceCache.TryGetValue(parsedProject.GraphNode, out HashSet<ProjectGraphNode> transitiveReferences))
+                if (transitiveReferenceCache.TryGetValue(parsedProject.GraphNode, out TransitiveReferences transitiveReferences))
                 {
                     return transitiveReferences;
                 }
@@ -198,18 +241,34 @@ namespace Microsoft.Build.Graph
                 {
                     ParsedProject reference = allParsedProjects[referenceInfo.ReferenceConfiguration];
 
+                    if (referenceInfo.IsPlatformNegotiationReference)
+                    {
+                        transitiveReferences.AddPlatformNegotiationReference(reference.GraphNode);
+                        continue;
+                    }
+
                     // AddInnerBuildEdges replaces an outer-build edge with edges to its inner builds using the
                     // outer-build edge's metadata. Do not add those same inner edges here with synthetic metadata.
                     if (parsedProject.GraphNode.ProjectType != ProjectInterpretation.ProjectType.OuterBuild ||
                         reference.GraphNode.ProjectType != ProjectInterpretation.ProjectType.InnerBuild)
                     {
-                        transitiveReferences.Add(reference.GraphNode);
+                        transitiveReferences.References.Add(reference.GraphNode);
                     }
 
+                    TransitiveReferences referenceTransitiveReferences = GetTransitiveProjectReferencesExcludingSelf(reference);
+
                     // Perf note: avoiding UnionWith to avoid boxing the HashSet enumerator.
-                    foreach (ProjectGraphNode transitiveReference in GetTransitiveProjectReferencesExcludingSelf(reference))
+                    foreach (ProjectGraphNode transitiveReference in referenceTransitiveReferences.References)
                     {
-                        transitiveReferences.Add(transitiveReference);
+                        transitiveReferences.References.Add(transitiveReference);
+                    }
+
+                    if (referenceTransitiveReferences.PlatformNegotiationReferences is not null)
+                    {
+                        foreach (ProjectGraphNode platformNegotiationReference in referenceTransitiveReferences.PlatformNegotiationReferences)
+                        {
+                            transitiveReferences.AddPlatformNegotiationReference(platformNegotiationReference);
+                        }
                     }
                 }
 
@@ -217,12 +276,34 @@ namespace Microsoft.Build.Graph
             }
         }
 
-        private static void AddEdgesFromSolution(IReadOnlyDictionary<ConfigurationMetadata, ParsedProject> allParsedProjects, IReadOnlyDictionary<string, IReadOnlyCollection<string>> solutionDependencies, GraphEdges edges)
+        private sealed class TransitiveReferences
+        {
+            public HashSet<ProjectGraphNode> References { get; } = [];
+
+            /// <summary>
+            /// Targets of the platform negotiation references of the project and its transitive references. Null when there are none.
+            /// </summary>
+            public HashSet<ProjectGraphNode> PlatformNegotiationReferences { get; private set; }
+
+            public void AddPlatformNegotiationReference(ProjectGraphNode node) => (PlatformNegotiationReferences ??= []).Add(node);
+        }
+
+        private static void AddEdgesFromSolution(
+            IReadOnlyDictionary<ConfigurationMetadata, ParsedProject> allParsedProjects,
+            IReadOnlyDictionary<string, IReadOnlyCollection<string>> solutionDependencies,
+            HashSet<ConfigurationMetadata> platformNegotiationLeafConfigurations,
+            GraphEdges edges)
         {
             var projectsByPath = new Dictionary<string, List<ProjectGraphNode>>();
 
             foreach (var project in allParsedProjects)
             {
+                // Platform negotiation leaves only answer GetTargetFrameworks, so solution dependencies don't apply to them.
+                if (platformNegotiationLeafConfigurations?.Contains(project.Key) == true)
+                {
+                    continue;
+                }
+
                 var projectPath = project.Value.GraphNode.ProjectInstance.FullPath;
 
                 if (projectsByPath.TryGetValue(projectPath, out List<ProjectGraphNode> value))
@@ -640,12 +721,90 @@ namespace Microsoft.Build.Graph
                 _projectReferrers.GetOrAdd(referenceInfo.ReferenceConfiguration, _ => new ConcurrentBag<string>())
                     .Add(parsedProject.ProjectInstance.FullPath);
 
-                SubmitProjectForParsing(referenceInfo.ReferenceConfiguration);
+                // Platform negotiation references become leaf nodes after all other nodes are found. See AddPlatformNegotiationNodes.
+                if (!referenceInfo.IsPlatformNegotiationReference)
+                {
+                    SubmitProjectForParsing(referenceInfo.ReferenceConfiguration);
+                }
 
                 referenceInfos.Add(referenceInfo);
             }
 
             return referenceInfos;
+        }
+
+        /// <summary>
+        /// Adds nodes for the configurations that platform negotiation references point to and that are not already in the graph.
+        /// </summary>
+        /// <remarks>
+        /// These nodes only need to answer GetTargetFrameworks, so they are leaves: their project references are not followed.
+        /// An outer build still gets its inner builds, also as leaves, because its GetTargetFrameworks target calls them.
+        /// The evaluations done for platform negotiation are reused, so non-multitargeting projects cost no extra evaluation.
+        /// </remarks>
+        private void AddPlatformNegotiationNodes(Dictionary<ConfigurationMetadata, ParsedProject> allParsedProjects)
+        {
+            ParallelWorkSet<ConfigurationMetadata, ParsedProject> workSet = null;
+
+            foreach (ParsedProject parsedProject in allParsedProjects.Values)
+            {
+                foreach (ProjectInterpretation.ReferenceInfo referenceInfo in parsedProject.ReferenceInfos)
+                {
+                    if (referenceInfo.IsPlatformNegotiationReference && !allParsedProjects.ContainsKey(referenceInfo.ReferenceConfiguration))
+                    {
+                        workSet ??= new ParallelWorkSet<ConfigurationMetadata, ParsedProject>(
+                            _degreeOfParallelism - ImplicitWorkerCount,
+                            EqualityComparer<ConfigurationMetadata>.Default,
+                            _cancellationToken);
+
+                        SubmitLeafProjectForParsing(referenceInfo.ReferenceConfiguration);
+                    }
+                }
+            }
+
+            if (workSet is null)
+            {
+                return;
+            }
+
+            workSet.WaitForAllWorkAndComplete();
+
+            _platformNegotiationLeafConfigurations = new HashSet<ConfigurationMetadata>(workSet.CompletedWork.Count);
+            foreach (KeyValuePair<ConfigurationMetadata, ParsedProject> leaf in workSet.CompletedWork)
+            {
+                allParsedProjects.Add(leaf.Key, leaf.Value);
+                _platformNegotiationLeafConfigurations.Add(leaf.Key);
+            }
+
+            void SubmitLeafProjectForParsing(ConfigurationMetadata configuration)
+            {
+                workSet.AddWork(configuration, () => ParseLeafProject(configuration));
+            }
+
+            ParsedProject ParseLeafProject(ConfigurationMetadata configuration)
+            {
+                ProjectInstance projectInstance = GetInstanceForPlatformNegotiationWithCaching(
+                    configuration.ProjectFullPath,
+                    configuration.GlobalProperties.ToDictionary(),
+                    _projectCollection);
+
+                var graphNode = new ProjectGraphNode(projectInstance);
+                var referenceInfos = new List<ProjectInterpretation.ReferenceInfo>();
+
+                if (graphNode.ProjectType == ProjectInterpretation.ProjectType.OuterBuild)
+                {
+                    foreach (ProjectInterpretation.ReferenceInfo innerBuildReference in _projectInterpretation.GetReferences(graphNode, _projectCollection, GetInstanceForPlatformNegotiationWithCaching, _graphMode))
+                    {
+                        if (!allParsedProjects.ContainsKey(innerBuildReference.ReferenceConfiguration))
+                        {
+                            SubmitLeafProjectForParsing(innerBuildReference.ReferenceConfiguration);
+                        }
+
+                        referenceInfos.Add(innerBuildReference);
+                    }
+                }
+
+                return new ParsedProject(configuration, graphNode, referenceInfos);
+            }
         }
 
         private ProjectInstance GetInstanceForPlatformNegotiationWithCaching(
@@ -723,6 +882,13 @@ namespace Microsoft.Build.Graph
                     updateValueFactory: static ((ProjectGraphNode node, ProjectGraphNode reference) key, ProjectItemInstance existingItem, ProjectItemInstance newItem) =>
 #pragma warning restore IDE0350
                     {
+                        // A platform negotiation edge only needs a subset of the targets of any other edge, so the other edge wins.
+                        bool existingIsPlatformNegotiation = ProjectInterpretation.IsPlatformNegotiationReferenceItem(existingItem);
+                        if (existingIsPlatformNegotiation != ProjectInterpretation.IsPlatformNegotiationReferenceItem(newItem))
+                        {
+                            return existingIsPlatformNegotiation ? newItem : existingItem;
+                        }
+
                         string existingTargetsMetadata = existingItem.GetMetadataValue(ItemMetadataNames.ProjectReferenceTargetsMetadataName);
                         string newTargetsMetadata = newItem.GetMetadataValue(ItemMetadataNames.ProjectReferenceTargetsMetadataName);
 

@@ -29,8 +29,11 @@ namespace Microsoft.Build.Graph
         private const string SetTargetFrameworkMetadataName = "SetTargetFramework";
         private const string GlobalPropertiesToRemoveMetadataName = "GlobalPropertiesToRemove";
         private const string ProjectReferenceTargetIsOuterBuildMetadataName = "OuterBuild";
+        private const string ProjectReferenceTargetIsForPlatformNegotiationMetadataName = "PlatformNegotiation";
+        private const string SkipGetTargetFrameworkPropertiesMetadataName = "SkipGetTargetFrameworkProperties";
         private const string InnerBuildReferenceItemName = "_ProjectSelfReference";
         internal static string TransitiveReferenceItemName = "_TransitiveProjectReference";
+        internal const string PlatformNegotiationReferenceItemName = "_PlatformNegotiationProjectReference";
         internal const string AddTransitiveProjectReferencesInStaticGraphPropertyName = "AddTransitiveProjectReferencesInStaticGraph";
         private const string PlatformLookupTableMetadataName = "PlatformLookupTable";
         private const string PlatformMetadataName = "Platform";
@@ -47,6 +50,18 @@ namespace Microsoft.Build.Graph
 
         private static readonly ImmutableList<GlobalPropertiesModifier> ModifierForNonMultitargetingNodes = [(GlobalPropertiesModifier)ProjectReferenceGlobalPropertiesModifier];
 
+        private static readonly ImmutableList<GlobalPropertiesModifier> PlatformNegotiationModifierForNonMultitargetingNodes = [(GlobalPropertiesModifier)PlatformNegotiationGlobalPropertiesModifier];
+
+        // Mirrors the RemoveProperties of the GetTargetFrameworks MSBuild call that the targets use for dynamic platform resolution.
+        private static readonly string[] PlatformNegotiationPropertiesToRemove =
+        [
+            PropertyNames.TargetFramework,
+            "RuntimeIdentifier",
+            "SelfContained",
+            PlatformMetadataName,
+            ConfigurationMetadataName,
+        ];
+
         internal enum ProjectType
         {
             OuterBuild,
@@ -54,11 +69,30 @@ namespace Microsoft.Build.Graph
             NonMultitargeting,
         }
 
-        internal readonly record struct ReferenceInfo(ConfigurationMetadata ReferenceConfiguration, ProjectItemInstance ProjectReferenceItem);
+        internal readonly record struct ReferenceInfo(ConfigurationMetadata ReferenceConfiguration, ProjectItemInstance ProjectReferenceItem)
+        {
+            /// <summary>
+            /// True when this reference models the GetTargetFrameworks call that dynamic platform resolution makes
+            /// with the referencing project's global properties minus Platform, Configuration, and the target framework properties.
+            /// </summary>
+            public bool IsPlatformNegotiationReference => IsPlatformNegotiationReferenceItem(ProjectReferenceItem);
+        }
+
+        internal static bool IsPlatformNegotiationReferenceItem(ProjectItemInstance referenceItem)
+            => string.Equals(referenceItem.ItemType, PlatformNegotiationReferenceItemName, StringComparison.Ordinal);
+
+        /// <summary>
+        /// True when the project calls GetTargetFrameworks on its references with Platform, Configuration, and the
+        /// target framework properties removed. This is what the ResolveProjectReferences logic of non-outer builds
+        /// does under dynamic platform resolution.
+        /// </summary>
+        internal static bool RequiresPlatformNegotiationReferences(ProjectGraphNode projectGraphNode)
+            => projectGraphNode.ProjectType != ProjectType.OuterBuild
+                && ConversionUtilities.ValidBooleanTrue(projectGraphNode.ProjectInstance.GetEngineRequiredPropertyValue(EnableDynamicPlatformResolutionPropertyName));
 
         private readonly struct TargetSpecification
         {
-            public TargetSpecification(string target, bool skipIfNonexistent)
+            public TargetSpecification(string target, bool skipIfNonexistent, bool isForPlatformNegotiation)
             {
                 // Verify that if this target is skippable then it equals neither
                 // ".default" nor ".projectReferenceTargetsOrDefaultTargets".
@@ -66,17 +100,21 @@ namespace Microsoft.Build.Graph
                     && !target.Equals(MSBuildConstants.ProjectReferenceTargetsOrDefaultTargetsMarker)), $"{target} cannot be marked as SkipNonexistentTargets");
                 Target = target;
                 SkipIfNonexistent = skipIfNonexistent;
+                IsForPlatformNegotiation = isForPlatformNegotiation;
             }
 
             public string Target { get; }
 
             public bool SkipIfNonexistent { get; }
+
+            public bool IsForPlatformNegotiation { get; }
         }
 
         public IEnumerable<ReferenceInfo> GetReferences(ProjectGraphNode projectGraphNode, ProjectCollection projectCollection, ProjectGraph.ProjectInstanceFactoryFunc projectInstanceFactory, ProjectGraphMode graphMode)
         {
             IEnumerable<ProjectItemInstance> projectReferenceItems;
             IEnumerable<GlobalPropertiesModifier> globalPropertiesModifiers = null;
+            IEnumerable<GlobalPropertiesModifier> platformNegotiationModifiers = null;
 
             ProjectInstance requesterInstance = projectGraphNode.ProjectInstance;
 
@@ -86,11 +124,14 @@ namespace Microsoft.Build.Graph
                     projectReferenceItems = ConstructInnerBuildReferences(requesterInstance);
                     break;
                 case ProjectType.InnerBuild:
-                    globalPropertiesModifiers = ModifierForNonMultitargetingNodes.Add((parts, reference) => parts.AddPropertyToUndefine(GetInnerBuildPropertyName(requesterInstance)));
+                    string innerBuildPropertyName = GetInnerBuildPropertyName(requesterInstance);
+                    globalPropertiesModifiers = ModifierForNonMultitargetingNodes.Add((parts, reference) => parts.AddPropertyToUndefine(innerBuildPropertyName));
+                    platformNegotiationModifiers = PlatformNegotiationModifierForNonMultitargetingNodes.Add((parts, reference) => parts.AddPropertyToUndefine(innerBuildPropertyName));
                     projectReferenceItems = requesterInstance.GetItems(ItemTypeNames.ProjectReference);
                     break;
                 case ProjectType.NonMultitargeting:
                     globalPropertiesModifiers = ModifierForNonMultitargetingNodes;
+                    platformNegotiationModifiers = PlatformNegotiationModifierForNonMultitargetingNodes;
                     projectReferenceItems = requesterInstance.GetItems(ItemTypeNames.ProjectReference);
                     break;
                 default:
@@ -103,6 +144,9 @@ namespace Microsoft.Build.Graph
             {
                 solutionConfiguration = new SolutionConfiguration(solutionConfigurationXml);
             }
+
+            bool enableDynamicPlatformResolution = ConversionUtilities.ValidBooleanTrue(requesterInstance.GetEngineRequiredPropertyValue(EnableDynamicPlatformResolutionPropertyName));
+            bool modelPlatformNegotiationReferences = RequiresPlatformNegotiationReferences(projectGraphNode);
 
             foreach (ProjectItemInstance projectReferenceItem in projectReferenceItems)
             {
@@ -118,7 +162,19 @@ namespace Microsoft.Build.Graph
                 }
 
                 string projectReferenceFullPath = projectReferenceItem.GetMetadataValue(FullPathMetadataName);
-                bool enableDynamicPlatformResolution = ConversionUtilities.ValidBooleanTrue(requesterInstance.GetEngineRequiredPropertyValue(EnableDynamicPlatformResolutionPropertyName));
+
+                ConfigurationMetadata platformNegotiationConfig = null;
+                if (modelPlatformNegotiationReferences
+                    && !string.Equals(projectReferenceItem.GetMetadataValue(SkipGetTargetFrameworkPropertiesMetadataName), "true", StringComparison.OrdinalIgnoreCase))
+                {
+                    platformNegotiationConfig = new ConfigurationMetadata(
+                        projectReferenceFullPath,
+                        GetGlobalPropertiesForItem(
+                            projectReferenceItem,
+                            requesterInstance.GlobalPropertiesDictionary,
+                            allowCollectionReuse: false,
+                            platformNegotiationModifiers));
+                }
 
                 PropertyDictionary<ProjectPropertyInstance> referenceGlobalProperties = GetGlobalPropertiesForItem(
                     projectReferenceItem,
@@ -178,7 +234,8 @@ namespace Microsoft.Build.Graph
 
                     var projectInstance = projectInstanceFactory(
                         projectReferenceFullPath,
-                        null, // Platform negotiation requires an evaluation with no global properties first
+                        // Evaluate the reference the same way the GetTargetFrameworks call that drives negotiation does at build time.
+                        platformNegotiationConfig?.GlobalProperties.ToDictionary(),
                         projectCollection);
 
                     string overridePlatformNegotiationMetadataValue = projectReferenceItem.GetMetadataValue(OverridePlatformNegotiationValue);
@@ -219,9 +276,7 @@ namespace Microsoft.Build.Graph
                         
                         // Yield only the outer build (no TargetFramework override)
                         // The ConstructInnerBuildReferences logic will discover and create the inner builds
-                        yield return new ReferenceInfo(new ConfigurationMetadata(projectReferenceFullPath, outerBuildProperties), projectReferenceItem);
-                        
-                        continue;
+                        referenceConfig = new ConfigurationMetadata(projectReferenceFullPath, outerBuildProperties);
                     }
                     else
                     {
@@ -233,13 +288,24 @@ namespace Microsoft.Build.Graph
                             // Remove TargetFramework that was set by SetTargetFramework metadata
                             var singleTargetProperties = new PropertyDictionary<ProjectPropertyInstance>(referenceGlobalProperties);
                             singleTargetProperties.Remove(PropertyNames.TargetFramework);
-                            yield return new ReferenceInfo(new ConfigurationMetadata(projectReferenceFullPath, singleTargetProperties), projectReferenceItem);
-                            continue;
+                            referenceConfig = new ConfigurationMetadata(projectReferenceFullPath, singleTargetProperties);
                         }
                     }
                 }
 
                 yield return new ReferenceInfo(referenceConfig, projectReferenceItem);
+
+                if (platformNegotiationConfig != null && !platformNegotiationConfig.Equals(referenceConfig))
+                {
+                    yield return new ReferenceInfo(
+                        platformNegotiationConfig,
+                        new ProjectItemInstance(
+                            project: requesterInstance,
+                            itemType: PlatformNegotiationReferenceItemName,
+                            includeEscaped: EscapingUtilities.Escape(projectReferenceFullPath),
+                            directMetadata: null,
+                            definingFileEscaped: requesterInstance.FullPath));
+                }
 
                 static void SetProperty(PropertyDictionary<ProjectPropertyInstance> properties, string propertyName, string propertyValue)
                 {
@@ -304,6 +370,12 @@ namespace Microsoft.Build.Graph
 
                             if (outerBuildReferencingProject.ProjectReferences.Contains(innerBuild))
                             {
+                                // A platform negotiation edge only needs a subset of the targets of any other edge, so keep the existing edge.
+                                if (IsPlatformNegotiationReferenceItem(newInnerBuildEdge))
+                                {
+                                    continue;
+                                }
+
                                 ProjectItemInstance existingInnerBuildEdge = graphBuilder.Edges[(outerBuildReferencingProject, innerBuild)];
 
                                 if (existingInnerBuildEdge.ItemType.Equals(TransitiveReferenceItemName, StringComparison.OrdinalIgnoreCase))
@@ -314,11 +386,10 @@ namespace Microsoft.Build.Graph
                                 {
                                     // An explicit reference to an inner build takes precedence over the edge generated
                                     // from the outer build. GraphEdges.AddOrUpdateEdge will preserve it and merge target metadata.
-                                    Assumed.Equal(
-                                        existingInnerBuildEdge.ItemType,
-                                        ItemTypeNames.ProjectReference,
-                                        StringComparison.OrdinalIgnoreCase,
-                                        "Only direct or transitive references may reference inner builds that got generated by outer builds");
+                                    Assumed.True(
+                                        existingInnerBuildEdge.ItemType.Equals(ItemTypeNames.ProjectReference, StringComparison.OrdinalIgnoreCase)
+                                            || IsPlatformNegotiationReferenceItem(existingInnerBuildEdge),
+                                        "Only direct, transitive, or platform negotiation references may reference inner builds that got generated by outer builds");
                                 }
                             }
 
@@ -387,6 +458,23 @@ namespace Microsoft.Build.Graph
             }
 
             return new GlobalPropertyPartsForMSBuildTask(newProperties, defaultParts.AdditionalProperties, newUndefineProperties);
+        }
+
+        /// <summary>
+        ///     Gets the global properties of the GetTargetFrameworks call that dynamic platform resolution makes on a project reference.
+        /// </summary>
+        /// <remarks>
+        ///     Unlike <see cref="ProjectReferenceGlobalPropertiesModifier"/>, this call does not pass SetConfiguration, SetPlatform, or SetTargetFramework.
+        /// </remarks>
+        private static GlobalPropertyPartsForMSBuildTask PlatformNegotiationGlobalPropertiesModifier(
+            GlobalPropertyPartsForMSBuildTask defaultParts,
+            ProjectItemInstance projectReference)
+        {
+            ImmutableList<string> undefineProperties = defaultParts.UndefineProperties
+                .AddRange(SplitPropertyNames(projectReference.GetMetadataValue(GlobalPropertiesToRemoveMetadataName)))
+                .AddRange(PlatformNegotiationPropertiesToRemove);
+
+            return new GlobalPropertyPartsForMSBuildTask(defaultParts.Properties, defaultParts.AdditionalProperties, undefineProperties);
         }
 
         private readonly struct GlobalPropertyPartsForMSBuildTask
@@ -574,6 +662,7 @@ namespace Microsoft.Build.Graph
                             string targetsMetadataValue = projectReferenceTarget.GetMetadataValue(ItemMetadataNames.ProjectReferenceTargetsMetadataName);
                             bool skipNonexistentTargets = MSBuildStringIsTrue(projectReferenceTarget.GetMetadataValue("SkipNonexistentTargets"));
                             bool targetsAreForOuterBuild = MSBuildStringIsTrue(projectReferenceTarget.GetMetadataValue(ProjectReferenceTargetIsOuterBuildMetadataName));
+                            bool targetsAreForPlatformNegotiation = MSBuildStringIsTrue(projectReferenceTarget.GetMetadataValue(ProjectReferenceTargetIsForPlatformNegotiationMetadataName));
 
                             // Append directly into the destination list. SemiColonTokenizer is a
                             // struct enumerator, so foreach avoids boxing it through IEnumerable<string>.
@@ -584,7 +673,7 @@ namespace Microsoft.Build.Graph
                             foreach (string target in ExpressionShredder.SplitSemiColonSeparatedList(targetsMetadataValue))
                             {
                                 dest ??= [];
-                                dest.Add(new TargetSpecification(target, skipNonexistentTargets));
+                                dest.Add(new TargetSpecification(target, skipNonexistentTargets, targetsAreForPlatformNegotiation));
                             }
                         }
                     }
@@ -593,7 +682,15 @@ namespace Microsoft.Build.Graph
                 return new TargetsToPropagate(targetsForOuterBuild, targetsForInnerBuild);
             }
 
-            public string[] GetApplicableTargetsForReference(ProjectGraphNode projectGraphNode)
+            /// <summary>
+            /// Gets the targets to call on a referenced node.
+            /// </summary>
+            /// <param name="projectGraphNode">The referenced node.</param>
+            /// <param name="isPlatformNegotiationReference">
+            /// True when the edge to <paramref name="projectGraphNode"/> models the GetTargetFrameworks call of dynamic platform resolution.
+            /// Such edges only receive targets whose ProjectReferenceTargets item has PlatformNegotiation="true".
+            /// </param>
+            public string[] GetApplicableTargetsForReference(ProjectGraphNode projectGraphNode, bool isPlatformNegotiationReference)
             {
                 int end = projectGraphNode.ProjectType switch
                 {
@@ -616,7 +713,8 @@ namespace Microsoft.Build.Graph
                 for (int i = 0; i < end; i++)
                 {
                     TargetSpecification t = _allTargets[i];
-                    if (!t.SkipIfNonexistent || projectGraphNode.ProjectInstance.Targets.ContainsKey(t.Target))
+                    if ((!isPlatformNegotiationReference || t.IsForPlatformNegotiation)
+                        && (!t.SkipIfNonexistent || projectGraphNode.ProjectInstance.Targets.ContainsKey(t.Target)))
                     {
                         result[writeIndex++] = t.Target;
                     }

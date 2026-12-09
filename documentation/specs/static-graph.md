@@ -312,6 +312,25 @@ According to the graph construction rules defined in the [multitargeting section
                           projC
 ```
 
+#### Dynamic platform resolution details
+
+When a project sets `EnableDynamicPlatformResolution=true`, it calls `GetTargetFrameworks` on each reference before it picks the reference's platform. That call removes `Platform`, `Configuration`, `TargetFramework`, `RuntimeIdentifier`, and `SelfContained` from the reference's global properties, so it often runs on a different configuration than the reference's real build.
+
+The graph models this call as a platform negotiation reference:
+
+- The graph adds an edge from the referencing project to a node that has the global properties of the `GetTargetFrameworks` call. If those global properties match the real reference, the graph reuses the real node and adds no additional edge. If a real reference and a platform negotiation reference lead to the same node, the edge is a real reference edge.
+- A platform negotiation node is a leaf. The graph does not add its project references, except that a multitargeting reference gets its inner builds. These inner builds are leaves too. Solution dependencies do not add edges to or from platform negotiation nodes.
+- The edge receives only targets from `ProjectReferenceTargets` items that have the `PlatformNegotiation=true` metadata. The common targets mark `GetTargetFrameworks` and `GetTargetFrameworksWithPlatformForSingleTargetFramework` this way.
+- The project references of a platform negotiation node are not part of the referencing project's transitive project reference closure. When a project with transitive project references uses dynamic platform resolution, it also gets platform negotiation edges to the platform negotiation nodes of its transitive references, because it calls `GetTargetFrameworks` on those references too. Like transitive references, this assumes the referencing project's call uses the same global properties as the call from the intermediate project. It also requires the intermediate project to enable dynamic platform resolution, because the graph creates platform negotiation nodes only from projects that do.
+
+```xml
+<ItemGroup>
+  <ProjectReferenceTargets Include="Build" Targets="GetTargetFrameworks" OuterBuild="true" PlatformNegotiation="true" />
+</ItemGroup>
+```
+
+With these nodes and target lists, [isolated](#isolated-builds) graph builds succeed with dynamic platform resolution.
+
 ### Underspecified graphs
 
 The intention is that the project graph and the target lists for each node be exactly correct, however MSBuild is quite flexible and particular projects or project types may not adequately describe these for the project graph.
